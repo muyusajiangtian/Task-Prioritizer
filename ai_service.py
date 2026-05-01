@@ -101,6 +101,14 @@ class AIPrioritizer:
         if not tasks:
             return []
 
+        priority_order_map = {
+            'highest': 0,
+            'high': 1,
+            'medium': 2,
+            'low': 3,
+            'lowest': 4
+        }
+
         prompt = self._build_prompt()
         chain = prompt | self.llm | JsonOutputParser()
 
@@ -127,7 +135,12 @@ class AIPrioritizer:
                     task['priority'] = task_info.get('priority', 'medium')
                     task['priority_reason'] = task_info.get('reason', '')
 
-                return tasks
+                sorted_tasks = sorted(
+                    tasks,
+                    key=lambda x: priority_order_map.get(x.get('priority', 'medium'), 2)
+                )
+
+                return sorted_tasks
             else:
                 raise ValueError(f"Unexpected result format: {type(result)}")
 
