@@ -5,6 +5,13 @@ from io import StringIO
 from database import TaskDatabase
 from ai_service import AIPrioritizer
 import os
+import uuid
+
+try:
+    from streamlit_sortables import sort_items
+    HAS_SORTABLES = True
+except ImportError:
+    HAS_SORTABLES = False
 
 st.set_page_config(
     page_title="任务优先级看板",
@@ -43,6 +50,10 @@ def get_prioritizer():
     return AIPrioritizer(use_ollama=use_ollama, model_name=model_name)
 
 
+def generate_unique_key():
+    return str(uuid.uuid4())[:8]
+
+
 def init_session_state():
     if 'tasks' not in st.session_state:
         st.session_state.tasks = []
@@ -60,6 +71,19 @@ def init_session_state():
         st.session_state.view_mode = '列表'
     if 'dependency_cache' not in st.session_state:
         st.session_state.dependency_cache = {}
+    if 'refresh_key' not in st.session_state:
+        st.session_state.refresh_key = generate_unique_key()
+    if 'dependency_refresh_key' not in st.session_state:
+        st.session_state.dependency_refresh_key = {}
+
+
+def force_refresh():
+    st.session_state.refresh_key = generate_unique_key()
+    st.rerun()
+
+
+def force_dependency_refresh(task_id: int):
+    st.session_state.dependency_refresh_key[task_id] = generate_unique_key()
 
 
 def render_sidebar():
@@ -109,7 +133,8 @@ def render_sidebar():
                     db.delete_task(task['id'])
                 st.session_state.confirm_clear = False
                 st.session_state.dependency_cache = {}
-                st.rerun()
+                st.session_state.dependency_refresh_key = {}
+                force_refresh()
             else:
                 st.session_state.confirm_clear = True
                 st.warning("再次点击确认清除所有任务")
@@ -179,8 +204,7 @@ def render_add_task_form():
                 )
                 st.success(f"任务 '{title}' 添加成功！")
                 st.session_state.show_add_form = False
-                st.session_state.dependency_cache = {}
-                st.rerun()
+                force_refresh()
         
         if cancel:
             st.session_state.show_add_form = False
@@ -242,20 +266,23 @@ def render_task_card(task: dict, db: TaskDatabase, show_buttons: bool = True):
         
         with col3:
             if show_buttons:
-                if st.button("🗑️", key=f"del_{task['id']}", help="删除任务"):
+                if st.button("🗑️", key=f"del_{task['id']}_{st.session_state.refresh_key}", help="删除任务"):
                     db.delete_task(task['id'])
-                    st.session_state.dependency_cache = {}
-                    st.rerun()
+                    st.session_state.dependency_refresh_key.pop(task['id'], None)
+                    force_refresh()
 
 
 def render_dependency_selector(task: dict, db: TaskDatabase):
-    all_tasks = db.get_all_tasks()
-    other_tasks = [t for t in all_tasks if t['id'] != task['id']]
+    task_id = task['id']
+    refresh_key = st.session_state.dependency_refresh_key.get(task_id, generate_unique_key())
     
-    with st.expander("🔗 管理依赖关系", expanded=False):
+    with st.expander("🔗 管理依赖关系", expanded=False, key=f"dep_expander_{task_id}_{refresh_key}"):
+        all_tasks = db.get_all_tasks()
+        other_tasks = [t for t in all_tasks if t['id'] != task_id]
+        
         col1, col2 = st.columns(2)
         
-        current_dependencies = db.get_task_dependencies(task['id'])
+        current_dependencies = db.get_task_dependencies(task_id)
         available_tasks = [t for t in other_tasks if t['id'] not in current_dependencies]
         
         with col1:
@@ -268,7 +295,7 @@ def render_dependency_selector(task: dict, db: TaskDatabase):
             else:
                 task_options = {t['id']: t['title'] for t in available_tasks}
                 
-                add_key = f"add_dep_{task['id']}"
+                add_key = f"add_dep_{task_id}_{refresh_key}"
                 
                 selected = st.multiselect(
                     f"选择 '{task['title']}' 依赖的任务",
@@ -280,11 +307,12 @@ def render_dependency_selector(task: dict, db: TaskDatabase):
                 
                 if selected:
                     for dep_id in selected:
-                        if db.add_dependency(task['id'], dep_id):
+                        if db.add_dependency(task_id, dep_id):
                             st.success(f"已添加依赖: {task_options[dep_id]}")
-                            st.session_state.dependency_cache = {}
                         else:
                             st.error(f"无法添加依赖（可能造成循环依赖）")
+                    force_dependency_refresh(task_id)
+                    st.rerun()
         
         with col2:
             st.markdown("**移除依赖:**")
@@ -298,7 +326,7 @@ def render_dependency_selector(task: dict, db: TaskDatabase):
                     if dep_task:
                         current_dep_tasks[dep_id] = dep_task['title']
                 
-                remove_key = f"remove_dep_{task['id']}"
+                remove_key = f"remove_dep_{task_id}_{refresh_key}"
                 
                 to_remove = st.multiselect(
                     f"选择要移除的依赖",
@@ -310,9 +338,10 @@ def render_dependency_selector(task: dict, db: TaskDatabase):
                 
                 if to_remove:
                     for dep_id in to_remove:
-                        db.remove_dependency(task['id'], dep_id)
+                        db.remove_dependency(task_id, dep_id)
                         st.success(f"已移除依赖: {current_dep_tasks[dep_id]}")
-                        st.session_state.dependency_cache = {}
+                    force_dependency_refresh(task_id)
+                    st.rerun()
 
 
 def render_draggable_list(tasks: list, db: TaskDatabase):
@@ -322,75 +351,154 @@ def render_draggable_list(tasks: list, db: TaskDatabase):
         st.info("暂无任务，请添加新任务")
         return
     
-    df_data = []
-    for task in tasks:
-        dependencies = db.get_task_dependencies(task['id'])
-        dep_titles = []
-        for dep_id in dependencies:
-            dep_task = db.get_task(dep_id)
-            if dep_task:
-                dep_titles.append(dep_task['title'])
+    if HAS_SORTABLES:
+        items = []
+        for task in tasks:
+            priority_color = PRIORITY_COLORS.get(task['priority'], '#808080')
+            priority_label = PRIORITY_LABELS.get(task['priority'], '中')
+            
+            dependencies = db.get_task_dependencies(task['id'])
+            dep_text = ""
+            if dependencies:
+                dep_titles = []
+                for dep_id in dependencies:
+                    dep_task = db.get_task(dep_id)
+                    if dep_task:
+                        dep_titles.append(dep_task['title'])
+                dep_text = f" | 依赖: {', '.join(dep_titles)}"
+            
+            item_html = f"""
+            <div style="
+                border-left: 4px solid {priority_color};
+                padding: 10px 15px;
+                margin: 5px 0;
+                background-color: #f8f9fa;
+                border-radius: 0 8px 8px 0;
+                cursor: grab;
+            ">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                    <span style="font-weight: bold;">{task['title']}</span>
+                    <span style="
+                        background-color: {priority_color};
+                        color: white;
+                        padding: 2px 8px;
+                        border-radius: 12px;
+                        font-size: 11px;
+                        font-weight: bold;
+                    ">
+                        {priority_label}
+                    </span>
+                </div>
+                <div style="font-size: 12px; color: #666; margin-top: 4px;">
+                    截止: {task.get('deadline', '未设置')} | 工时: {task.get('estimated_hours', 0)}小时{dep_text}
+                </div>
+            </div>
+            """
+            items.append({
+                'id': str(task['id']),
+                'content': item_html,
+                'original_order': task['priority_order']
+            })
         
-        df_data.append({
-            '排序': task['priority_order'],
-            'ID': task['id'],
-            '标题': task['title'],
-            '优先级': PRIORITY_LABELS.get(task.get('priority', 'medium'), '中'),
-            '截止日期': task.get('deadline', ''),
-            '预估工时(小时)': task.get('estimated_hours', 0),
-            '依赖': ', '.join(dep_titles) if dep_titles else '无'
-        })
-    
-    df = pd.DataFrame(df_data)
-    df = df.drop(columns=['排序'])
-    
-    st.markdown("""
-    <style>
-    .stDataEditor [data-testid="stDataEditor"] {
-        min-height: 400px;
-    }
-    </style>
-    """, unsafe_allow_html=True)
-    
-    edited_df = st.data_editor(
-        df,
-        num_rows="dynamic",
-        column_order=["ID", "标题", "优先级", "截止日期", "预估工时(小时)", "依赖"],
-        column_config={
-            "ID": st.column_config.NumberColumn("ID", width="small", disabled=True),
-            "标题": st.column_config.TextColumn("标题", width="large", disabled=True),
-            "优先级": st.column_config.SelectboxColumn(
-                "优先级",
-                options=list(PRIORITY_LABELS.values()),
-                width="medium",
-                disabled=True
-            ),
-            "截止日期": st.column_config.DateColumn("截止日期", width="medium", disabled=True),
-            "预估工时(小时)": st.column_config.NumberColumn("预估工时", width="medium", disabled=True),
-            "依赖": st.column_config.TextColumn("依赖", width="large", disabled=True)
-        },
-        hide_index=True,
-        use_container_width=True,
-        key="task_table"
-    )
-    
-    edited_ids = edited_df['ID'].tolist() if not edited_df.empty else []
-    original_ids = [t['id'] for t in tasks]
-    
-    if edited_ids != original_ids and len(edited_ids) == len(original_ids):
-        db.reorder_priorities(edited_ids)
-        st.success("排序已更新！")
-        st.rerun()
+        st.markdown("**拖拽下方任务卡片调整顺序：**")
+        
+        original_order = [str(t['id']) for t in tasks]
+        
+        try:
+            sorted_result = sort_items(
+                items,
+                key=f"sortable_{st.session_state.refresh_key}",
+                direction="vertical"
+            )
+            
+            if sorted_result:
+                new_order = [item['id'] for item in sorted_result]
+                
+                if new_order != original_order and len(new_order) == len(original_order):
+                    new_order_int = [int(id_str) for id_str in new_order]
+                    db.reorder_priorities(new_order_int)
+                    st.success("排序已更新！")
+                    force_refresh()
+        except Exception as e:
+            st.warning(f"拖拽排序组件加载中，请刷新页面重试")
+            render_simple_task_list(tasks, db)
+    else:
+        st.warning("未安装 streamlit-sortables，使用简单列表模式")
+        st.info("请运行: pip install streamlit-sortables")
+        render_simple_task_list(tasks, db)
     
     st.divider()
-    
     st.markdown("### 任务详情")
-    for task_id in edited_ids:
-        task = db.get_task(task_id)
-        if task:
-            render_task_card(task, db, show_buttons=True)
-            render_dependency_selector(task, db)
-            st.divider()
+    
+    current_tasks = db.get_all_tasks()
+    for task in current_tasks:
+        render_task_card(task, db, show_buttons=True)
+        render_dependency_selector(task, db)
+        st.divider()
+
+
+def render_simple_task_list(tasks: list, db: TaskDatabase):
+    st.markdown("**任务列表（点击 ⬆️/⬇️ 调整顺序）：**")
+    
+    for i, task in enumerate(tasks):
+        col1, col2, col3 = st.columns([6, 1, 1])
+        
+        priority_color = PRIORITY_COLORS.get(task['priority'], '#808080')
+        priority_label = PRIORITY_LABELS.get(task['priority'], '中')
+        
+        with col1:
+            st.markdown(f"""
+            <div style="
+                border-left: 3px solid {priority_color};
+                padding: 8px 12px;
+                margin: 5px 0;
+                background-color: #f8f9fa;
+                border-radius: 0 5px 5px 0;
+            ">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                    <span><strong>{task['title']}</strong></span>
+                    <span style="
+                        background-color: {priority_color};
+                        color: white;
+                        padding: 2px 8px;
+                        border-radius: 12px;
+                        font-size: 11px;
+                    ">
+                        {priority_label}
+                    </span>
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+        
+        with col2:
+            if i > 0:
+                if st.button("⬆️", key=f"up_{task['id']}_{st.session_state.refresh_key}"):
+                    tasks = db.get_all_tasks()
+                    new_order = []
+                    for idx, t in enumerate(tasks):
+                        if idx == i - 1:
+                            new_order.append(task['id'])
+                        elif idx == i:
+                            new_order.append(tasks[i-1]['id'])
+                        else:
+                            new_order.append(t['id'])
+                    db.reorder_priorities(new_order)
+                    force_refresh()
+        
+        with col3:
+            if i < len(tasks) - 1:
+                if st.button("⬇️", key=f"down_{task['id']}_{st.session_state.refresh_key}"):
+                    tasks = db.get_all_tasks()
+                    new_order = []
+                    for idx, t in enumerate(tasks):
+                        if idx == i:
+                            new_order.append(tasks[i+1]['id'])
+                        elif idx == i + 1:
+                            new_order.append(task['id'])
+                        else:
+                            new_order.append(t['id'])
+                    db.reorder_priorities(new_order)
+                    force_refresh()
 
 
 def render_kanban_view(tasks: list, db: TaskDatabase):
@@ -462,9 +570,9 @@ def render_kanban_view(tasks: list, db: TaskDatabase):
                             
                             col_del, _ = st.columns([1, 3])
                             with col_del:
-                                if st.button("🗑️ 删除", key=f"kanban_del_{task['id']}"):
+                                if st.button("🗑️ 删除", key=f"kanban_del_{task['id']}_{st.session_state.refresh_key}"):
                                     db.delete_task(task['id'])
-                                    st.rerun()
+                                    force_refresh()
 
 
 def render_task_list(tasks: list, db: TaskDatabase):
@@ -494,7 +602,7 @@ def ai_reprioritize():
         db.reorder_priorities(task_ids_ordered)
         
         st.success("AI 优先级排序完成！任务已按优先级重新排列。")
-        st.rerun()
+        force_refresh()
         
     except Exception as e:
         st.error(f"AI 排序失败: {str(e)}")
@@ -569,10 +677,12 @@ def main():
             options=["列表", "看板"],
             horizontal=True,
             label_visibility="collapsed",
-            index=0 if current_view == "列表" else 1
+            index=0 if current_view == "列表" else 1,
+            key=f"view_radio_{st.session_state.refresh_key}"
         )
         if view_mode != current_view:
             st.session_state.view_mode = view_mode
+            st.rerun()
     
     tasks = db.get_all_tasks()
     
