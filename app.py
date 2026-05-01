@@ -358,39 +358,50 @@ def render_draggable_list(tasks: list, db: TaskDatabase):
         sortable_items = []
         for task in tasks:
             priority_label = PRIORITY_LABELS.get(task['priority'], '中')
+            priority_color = PRIORITY_COLORS.get(task['priority'], '#808080')
             
-            item_display = f"[ID:{task['id']}] {task['title']} [{priority_label}]"
-            if task.get('deadline'):
-                item_display += f" | 截止: {task['deadline']}"
+            desc_preview = ""
+            if task.get('description'):
+                desc = task['description'][:50]
+                if len(task['description']) > 50:
+                    desc += "..."
+                desc_preview = f"\n   💬 {desc}"
+            
+            deadline_text = f" | 📅 {task['deadline']}" if task.get('deadline') else ""
+            
+            item_display = f"📋 [ID:{task['id']}] {task['title']} [{priority_label}]{deadline_text}{desc_preview}"
             sortable_items.append(item_display)
         
         st.markdown("**拖拽下方任务调整顺序（顶部优先级最高）：**")
-        st.caption("💡 提示：拖拽任务调整顺序后，页面会自动保存并刷新")
+        st.caption("💡 提示：拖拽任务调整顺序后，新顺序会自动保存到数据库")
         
         try:
             custom_style = """
             .sortable-component {
                 background-color: #f8f9fa;
-                border-radius: 10px;
-                padding: 15px;
-                margin: 15px 0;
-                border: 1px solid #e9ecef;
+                border-radius: 12px;
+                padding: 16px;
+                margin: 16px 0;
+                border: 1px solid #e0e0e0;
+                box-shadow: 0 2px 8px rgba(0,0,0,0.06);
             }
             .sortable-item {
                 background-color: white;
                 border: 2px solid #e0e0e0;
-                border-radius: 8px;
-                padding: 14px 18px;
-                margin: 8px 0;
+                border-radius: 10px;
+                padding: 16px 20px;
+                margin: 10px 0;
                 cursor: grab;
-                transition: all 0.2s ease;
+                transition: all 0.25s ease;
                 font-size: 14px;
+                line-height: 1.5;
+                white-space: pre-wrap;
             }
             .sortable-item:hover {
-                background-color: #f0f7ff;
-                border-color: #6495ED;
-                box-shadow: 0 3px 10px rgba(100, 149, 237, 0.25);
-                transform: translateY(-1px);
+                background-color: #f0f8ff;
+                border-color: #4a9eff;
+                box-shadow: 0 4px 16px rgba(74, 158, 255, 0.2);
+                transform: translateY(-2px);
             }
             """
             
@@ -411,8 +422,7 @@ def render_draggable_list(tasks: list, db: TaskDatabase):
                 
                 if new_order != original_order and len(new_order) == len(original_order):
                     db.reorder_priorities(new_order)
-                    st.success("✅ 排序已保存到数据库！页面正在刷新...")
-                    st.rerun()
+                    st.success("✅ 排序已保存到数据库！")
                     
         except Exception as e:
             st.error(f"拖拽排序组件错误: {str(e)}")
