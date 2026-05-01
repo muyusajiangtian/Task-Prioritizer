@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import re
 from datetime import datetime, date
 from io import StringIO
 from database import TaskDatabase
@@ -70,6 +71,10 @@ def init_session_state():
         st.session_state.model_name = 'llama3'
     if 'view_mode' not in st.session_state:
         st.session_state.view_mode = '列表'
+
+
+def force_refresh():
+    st.rerun()
 
 
 def render_sidebar():
@@ -347,76 +352,71 @@ def render_draggable_list(tasks: list, db: TaskDatabase):
         return
     
     if HAS_SORTABLES:
-        items = []
+        task_id_to_task = {task['id']: task for task in tasks}
+        original_order = [task['id'] for task in tasks]
+        
+        sortable_items = []
         for task in tasks:
-            priority_color = PRIORITY_COLORS.get(task['priority'], '#808080')
             priority_label = PRIORITY_LABELS.get(task['priority'], '中')
             
-            dependencies = db.get_task_dependencies(task['id'])
-            dep_text = ""
-            if dependencies:
-                dep_titles = []
-                for dep_id in dependencies:
-                    dep_task = db.get_task(dep_id)
-                    if dep_task:
-                        dep_titles.append(dep_task['title'])
-                dep_text = f" | 依赖: {', '.join(dep_titles)}"
-            
-            item_html = f"""
-            <div style="
-                border-left: 4px solid {priority_color};
-                padding: 10px 15px;
-                margin: 5px 0;
-                background-color: #f8f9fa;
-                border-radius: 0 8px 8px 0;
-                cursor: grab;
-            ">
-                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;">
-                    <span style="font-weight: bold; font-size: 14px;">{task['title']}</span>
-                    <span style="
-                        background-color: {priority_color};
-                        color: white;
-                        padding: 2px 8px;
-                        border-radius: 12px;
-                        font-size: 11px;
-                        font-weight: bold;
-                        white-space: nowrap;
-                    ">
-                        {priority_label}
-                    </span>
-                </div>
-                <div style="font-size: 12px; color: #666; margin-top: 4px; line-height: 1.4;">
-                    截止: {task.get('deadline', '未设置')} | 工时: {task.get('estimated_hours', 0)}小时{dep_text}
-                </div>
-            </div>
-            """
-            items.append({
-                'id': str(task['id']),
-                'content': item_html
-            })
+            item_display = f"[ID:{task['id']}] {task['title']} [{priority_label}]"
+            if task.get('deadline'):
+                item_display += f" | 截止: {task['deadline']}"
+            sortable_items.append(item_display)
         
-        st.markdown("**拖拽下方任务卡片调整顺序（顶部优先级最高）：**")
-        
-        original_order = [str(t['id']) for t in tasks]
+        st.markdown("**拖拽下方任务调整顺序（顶部优先级最高）：**")
+        st.caption("💡 提示：拖拽任务调整顺序后，页面会自动保存并刷新")
         
         try:
-            sorted_result = sort_items(
-                items,
-                key="sortable_tasks",
-                direction="vertical"
+            custom_style = """
+            .sortable-component {
+                background-color: #f8f9fa;
+                border-radius: 10px;
+                padding: 15px;
+                margin: 15px 0;
+                border: 1px solid #e9ecef;
+            }
+            .sortable-item {
+                background-color: white;
+                border: 2px solid #e0e0e0;
+                border-radius: 8px;
+                padding: 14px 18px;
+                margin: 8px 0;
+                cursor: grab;
+                transition: all 0.2s ease;
+                font-size: 14px;
+            }
+            .sortable-item:hover {
+                background-color: #f0f7ff;
+                border-color: #6495ED;
+                box-shadow: 0 3px 10px rgba(100, 149, 237, 0.25);
+                transform: translateY(-1px);
+            }
+            """
+            
+            sorted_items = sort_items(
+                sortable_items,
+                key="sortable_tasks_main",
+                custom_style=custom_style
             )
             
-            if sorted_result and len(sorted_result) > 0:
-                new_order = [str(item['id']) for item in sorted_result]
+            if sorted_items and len(sorted_items) == len(tasks):
+                new_order = []
+                for sorted_item in sorted_items:
+                    match = re.search(r'\[ID:(\d+)\]', sorted_item)
+                    if match:
+                        task_id = int(match.group(1))
+                        if task_id in task_id_to_task and task_id not in new_order:
+                            new_order.append(task_id)
                 
                 if new_order != original_order and len(new_order) == len(original_order):
-                    new_order_int = [int(id_str) for id_str in new_order]
-                    db.reorder_priorities(new_order_int)
-                    st.success("✅ 排序已更新！")
+                    db.reorder_priorities(new_order)
+                    st.success("✅ 排序已保存到数据库！页面正在刷新...")
                     st.rerun()
+                    
         except Exception as e:
             st.error(f"拖拽排序组件错误: {str(e)}")
-            st.info("正在使用备用排序模式...")
+            st.info("🔄 正在使用备用排序模式...")
             render_simple_task_list(tasks, db)
     else:
         st.warning("⚠️ 未安装 streamlit-sortables，使用简单列表模式")
